@@ -9,6 +9,7 @@ Python standard library only, so there is nothing to `pip install`.
 
 Download and install `vibe-sandbox`:
 ```plain
+mkdir -p ~/.local/bin
 curl -sSL https://codeberg.org/nachtsieb/vibe-sandbox/raw/branch/main/vibe-sandbox -o ~/.local/bin/vibe-sandbox && chmod +x ~/.local/bin/vibe-sandbox
 ```
 
@@ -36,27 +37,27 @@ The workspace is mounted into the container at `/workspace/<directory-name>` and
 
 ## Options
 
-| Option | Description |
-| --- | --- |
-| `-w`, `--workspace TEXT` | Workspace directory (defaults to current directory) |
-| `--no-pull` | Don't pull the latest image before running |
-| `-m`, `--memory TEXT` | Memory limit, `8` being 8G (default: `4G`) |
-| `-c`, `--cpus TEXT` | CPU limit (default: `2.0`) |
-| `--model TEXT` | Name of the model to use |
-| `-v`, `--volume TEXT` | Additional path to mount (see [Volumes](#volumes)) |
-| `--ssh-key TEXT` | SSH key from `~/.ssh` to mount read-only (see [SSH keys](#ssh-keys)) |
-| `-r`, `--resume` | Resume the most recent session |
-| `-b`, `--blacklist TEXT` | Directory to hide inside the container (see [Blacklist](#blacklist)) |
-| `-k`, `--kubernetes`, `--kube` | Mount `~/.kube/config` read-only |
-| `-D`, `--docker-arg TEXT` | Extra argument for `docker run` (see [Docker arguments](#docker-arguments)) |
-| `-e`, `--env TEXT` | Extra environment variable for the container (see [Environment](#environment)) |
-| `--verbose` | Print the full docker command before running it |
-| `--config-dir TEXT` | Vibe configuration directory for this session (default: `~/.vibe-sandbox`) |
-| `--gpus` | Shorthand for `--docker-arg=--gpus=all` |
-| `--voice` | Pass host audio devices into the container and enable voice mode |
-| `--no-clipboard` | Don't expose the host clipboard to the container |
-| `--version` | Print the script version |
-| `--help` | Print the help |
+| Option                         | Description                                                                    |
+|--------------------------------|--------------------------------------------------------------------------------|
+| `-w`, `--workspace TEXT`       | Workspace directory (defaults to current directory)                            |
+| `--no-pull`                    | Don't pull the latest image before running                                     |
+| `-m`, `--memory TEXT`          | Memory limit, `8` being 8G (default: `4G`)                                     |
+| `-c`, `--cpus TEXT`            | CPU limit (default: `2.0`)                                                     |
+| `--model TEXT`                 | Name of the model to use                                                       |
+| `-v`, `--volume TEXT`          | Additional path to mount (see [Volumes](#volumes))                             |
+| `--ssh-key TEXT`               | SSH key from `~/.ssh` to mount read-only (see [SSH keys](#ssh-keys))           |
+| `-r`, `--resume`               | Resume the most recent session                                                 |
+| `-b`, `--blacklist TEXT`       | Directory to hide inside the container (see [Blacklist](#blacklist))           |
+| `-k`, `--kubernetes`, `--kube` | Mount `~/.kube/config` read-only                                               |
+| `-D`, `--docker-arg TEXT`      | Extra argument for `docker run` (see [Docker arguments](#docker-arguments))    |
+| `-e`, `--env TEXT`             | Extra environment variable for the container (see [Environment](#environment)) |
+| `--verbose`                    | Print the full docker command before running it                                |
+| `--config-dir TEXT`            | Vibe configuration directory for this session (default: `~/.vibe-sandbox`)     |
+| `--gpus`                       | Shorthand for `--docker-arg=--gpus=all`                                        |
+| `--voice`                      | Pass host audio devices into the container and enable voice mode               |
+| `--no-clipboard`               | Don't expose the host clipboard to the container                               |
+| `--version`                    | Print the script version                                                       |
+| `--help`                       | Print the help                                                                 |
 
 Arguments the script does not recognise are passed to vibe inside the container,
 e.g. `vibe-sandbox --agent ask`. Use `--` to stop option parsing.
@@ -181,8 +182,8 @@ must match `[A-Za-z_][A-Za-z0-9_]*`.
 ## Model and resume
 
 `--model` selects the model for the session. It is passed as the
-`VIBE_ACTIVE_MODEL` environment variable, because vibe's own `--model` flag only
-applies to headless (`-p`) runs:
+`VIBE_ACTIVE_MODEL` environment variable, the configuration override vibe
+documents for exactly this purpose:
 
 ```plain
 vibe-sandbox --model mistral-medium-3.5
@@ -299,13 +300,18 @@ over a per-session unix socket. The bridge:
 
 - serves only `image/*` reads, never text or arbitrary clipboard content
 - answers only while this session's terminal has seen input in the last 30
-  seconds, so an abandoned sandbox cannot help itself
+  seconds, so an abandoned sandbox cannot help itself. This gate reads the
+  terminal's access time, which `relatime` mounts (the Linux default) update
+  lazily; it is a brake, not focus detection, and an abandoned sandbox may
+  keep access for longer than 30 seconds on such systems.
 - caps a request at 256 bytes and an image at 10 MiB
 - lives in a `0700` directory with a `0600` socket, mounted read-only
 
-The host needs `wl-clipboard` (Wayland) or `xclip` (X11). Without either the
-bridge stays off and `vibe-paste` is unavailable; everything else works as
-usual. `--no-clipboard` turns it off explicitly.
+The host needs `wl-clipboard` (Wayland) or `xclip` (X11) — a Linux host: on
+macOS, Docker Desktop cannot forward unix sockets through its file sharing,
+so the bridge stays off there. Without either the bridge stays off and
+`vibe-paste` is unavailable; everything else works as usual. `--no-clipboard`
+turns it off explicitly.
 
 ## Verbose
 
@@ -387,15 +393,16 @@ commands.
 The sandbox is a convenience wrapper, not a security boundary against a
 determined attacker. What the script does:
 
-- runs the container with `--security-opt no-new-privileges=true`
+- runs the container with `--security-opt no-new-privileges=true` and `--init`,
+  so signals reach vibe and zombie processes are reaped
 - maps the invoking UID/GID into the container instead of running as root
 - refuses to run as root on the host
 - validates every host path before it reaches `docker run`, and rejects the
   Docker socket, `/proc`, `/sys`, `/dev`, and non-file/non-directory paths
 - never builds a shell command line: `docker` is executed directly with an
   argument vector, so no user input is ever interpreted by a shell
-- mounts the configuration directory with mode `0700` and warns when it is
-  readable by other users
+- creates a missing configuration directory with mode `0700` and warns when
+  an existing one is readable by other users
 - verifies an Ed25519 signature over every self-update before parsing it, with
   the public key pinned in the script
 - reaches the host clipboard only through a per-session unix socket that serves

@@ -6,6 +6,8 @@ variable "VIBE_VERSION" {
   default = "unknown"
 }
 
+# `base` builds for the builder's native platform (local builds);
+# `push-base` pins linux/amd64 for publishing, matching the `push` target.
 target "base" {
   dockerfile = "Dockerfile.base"
   tags = ["nachtsieb/vibe-sandbox-base:latest"]

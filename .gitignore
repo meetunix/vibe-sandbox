@@ -1,3 +1,5 @@
 .idea
 .venv
 .mistral-vibe-version
+vibe-sandbox-release.pem
+__pycache__/

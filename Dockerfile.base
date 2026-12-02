@@ -4,7 +4,6 @@ COPY --from=ghcr.io/astral-sh/ruff:latest /ruff /bin/
 COPY --from=ghcr.io/astral-sh/ty:latest /ty /bin/
 
 ENV DEBIAN_FRONTEND=noninteractive
-ENV NODE_ENV=production
 
 # uv installs every tool into its own venv below UV_TOOL_DIR and links the
 # console scripts into UV_TOOL_BIN_DIR. Pointing the latter at /usr/local/bin
@@ -130,12 +129,26 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv tool install --python /usr/bin/python3 ansible --with-executables-from ansible-core; \
     chmod -R a+rX /opt/uv
 
-RUN curl -L https://dl.k8s.io/release/v1.35.7/bin/linux/amd64/kubectl > /usr/local/bin/kubectl && chmod +x /usr/local/bin/kubectl
+# Pinned downloads with hardcoded SHA256 digests: a bumped version without a
+# matching digest fails the build instead of installing whatever the URL
+# serves. Digests are the ones published at dl.k8s.io (kubectl.sha256) and
+# get.helm.sh (*.sha256sum).
+ARG KUBECTL_VERSION=v1.35.7
+ARG KUBECTL_SHA256=12e97f9d23a9f6cbb87b89becd6bd291e1a858a3379a4e11e2c822c4c1530052
+ARG HELM_VERSION=v4.3.0
+ARG HELM_SHA256=86584a54def73570558f66f5111cc53dfed56689637ae32c1201205d494f54fb
 
-RUN curl -L https://get.helm.sh/helm-v4.3.0-linux-amd64.tar.gz | tar -xz -C /tmp \
-    && mv /tmp/linux-amd64/helm /usr/local/bin/helm \
-    && chmod +x /usr/local/bin/helm \
-    && rm -rf /tmp/linux-amd64
+RUN curl -fsSL -o /usr/local/bin/kubectl \
+        "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
+ && echo "${KUBECTL_SHA256}  /usr/local/bin/kubectl" | sha256sum -c - \
+ && chmod 0755 /usr/local/bin/kubectl
+
+RUN curl -fsSL -o /tmp/helm.tar.gz \
+        "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" \
+ && echo "${HELM_SHA256}  /tmp/helm.tar.gz" | sha256sum -c - \
+ && tar -xzf /tmp/helm.tar.gz -C /tmp \
+ && install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm \
+ && rm -rf /tmp/linux-amd64 /tmp/helm.tar.gz
 
 RUN cpanm Plerd --force
 

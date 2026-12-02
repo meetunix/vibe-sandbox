@@ -10,8 +10,13 @@ Everything below assumes you are in the repository root and that `openssl` is
 
 ## One-time: pin your release key
 
-Do this once. The private key stays offline — never on a build host, never in
-CI, never in the repository.
+Done for this repository: `RELEASE_KEYS` in `vibe-sandbox` pins the current
+release key and `vibe-sandbox-release.pem` (gitignored) holds its private
+half. Keep the private key offline — never on a build host, never in CI,
+never in the repository. If it ever lives on a machine you do not control,
+treat it as compromised and rotate (see [Key rotation](#key-rotation)).
+
+If you ever need a fresh pair:
 
 ```bash
 openssl genpkey -algorithm ed25519 -out vibe-sandbox-release.pem
@@ -28,7 +33,7 @@ The result is 44 characters ending in `=`. It goes into the tuple:
 
 ```python
 RELEASE_KEYS: tuple[str, ...] = (
-    "xjWB5/MxxffYiw6uwTUj/7AW43GG+7jnsZ6nPzB1vec=",
+    "xBUbDcS/AJ/mLqmUnhxRKLKuGWmORdqe1jaWd/BeErQ=",
 )
 ```
 
@@ -36,14 +41,19 @@ RELEASE_KEYS: tuple[str, ...] = (
 rotation. An empty tuple makes `upgrade` and `verify` fail closed — that is the
 correct state for a build without a key, not a bug.
 
-If you keep the private key in the repository directory, add it to
-`.gitignore`:
-
-```bash
-echo 'vibe-sandbox-release.pem' >> .gitignore
-```
+The private key is covered by `.gitignore`; double-check before your first
+`git add`.
 
 ## Script release
+
+`./release.sh <VERSION>` automates this flow: it bumps the version, runs the
+checks, fetches the signing key from the pass store
+(`pass show vibe-sandbox/release-key`; `--key FILE` signs with a local PEM
+instead), writes `vibe-sandbox.sig`, and verifies it. `--commit` commits both
+files, `--push` also pushes branch main. Re-running with the same version
+skips the bump and re-signs — the repair after editing the script
+post-signature. Steps 2 (docs), 7 (served bytes) and 8 (rollout) remain
+manual. The steps below describe what the script does, for signing by hand.
 
 ### 1. Bump the version
 
@@ -66,6 +76,7 @@ to downgrade.
 ```bash
 python3 -m py_compile vibe-sandbox
 python3 -c "import ast; ast.parse(open('vibe-sandbox').read(), feature_version=(3, 10))"
+python3 tests/test_vibe_sandbox.py
 ./vibe-sandbox --version
 ./vibe-sandbox --help
 ./vibe-sandbox --verbose
@@ -154,7 +165,7 @@ Updated vibe-sandbox: v2.0.0 -> v2.1.0 (signed by SHA256:d1726225ff0a671c...)
 
 Only when `Dockerfile`, `Dockerfile.base`, or `entrypoint.sh` changed.
 
-1. Build and push the base image: `./build.sh base` (pushes `nachtsieb/vibe-sandbox-base:latest`).
+1. Build and push the base image: `./build.sh base` (builds the pinned `push-base` bake target, i.e. `linux/amd64`, and pushes `nachtsieb/vibe-sandbox-base:latest`).
 2. Build and push the main image: `docker buildx bake -f docker-bake.hcl --push` (pushes `nachtsieb/vibe-sandbox:latest`).
 3. Check it: run `vibe-sandbox` with `--pull always` (the default) and confirm the container starts with the expected changes.
 

@@ -7,6 +7,7 @@ Standard library only, Python 3.10 or newer.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import binascii
 import contextlib
@@ -36,7 +37,7 @@ try:
 except ImportError:  # non-POSIX host
     grp = None  # type: ignore[assignment]
 
-SCRIPT_VERSION = "2.0.0"
+SCRIPT_VERSION = "2.1.0"
 SCRIPT_URL = "https://codeberg.org/nachtsieb/vibe-sandbox/raw/branch/main/vibe-sandbox"
 SIGNATURE_URL = SCRIPT_URL + ".sig"
 IMAGE = "nachtsieb/vibe-sandbox:latest"
@@ -47,7 +48,9 @@ IMAGE = "nachtsieb/vibe-sandbox:latest"
 #   openssl genpkey -algorithm ed25519 -out release.pem
 #   openssl pkey -in release.pem -pubout -outform DER | tail -c 32 | base64 -w0
 # Add further keys here to rotate; an empty tuple makes upgrade fail closed.
-RELEASE_KEYS: tuple[str, ...] = ()
+RELEASE_KEYS: tuple[str, ...] = (
+    "xBUbDcS/AJ/mLqmUnhxRKLKuGWmORdqe1jaWd/BeErQ=",
+)
 
 CONTAINER_HOME = "/home/vibe-user"
 CONTAINER_WORKSPACE = "/workspace"
@@ -483,7 +486,12 @@ def resolve_config_dir(raw: str | None) -> Path:
         raise SandboxError("--config-dir requires a non-empty path")
     path = Path(raw).expanduser() if raw else home_dir() / DEFAULT_CONFIG_DIRNAME
     if not path.is_absolute():
-        path = Path.cwd() / path
+        try:
+            path = Path.cwd() / path
+        except OSError as exc:
+            raise SandboxError(
+                f"could not determine the current working directory: {exc}"
+            ) from exc
 
     created = False
     if not path.exists():
@@ -896,10 +904,14 @@ def build_docker_command(
 
     voice_args = add_voice_args(plan, uid) if args.voice else []
 
+    # --init runs docker's init (tini) as PID 1: signals reach vibe even
+    # though it ignores the PID-1 default dispositions, and orphaned
+    # processes (the image ships databases) are reaped instead of piling up.
     command = [
         "docker",
         "run",
         "--rm",
+        "--init",
         "--name",
         f"vibe-sandbox-{_random_suffix()}",
         "--security-opt",
@@ -912,7 +924,9 @@ def build_docker_command(
     if not args.no_pull:
         command += ["--pull", "always"]
     command += ["-i"]
-    if sys.stdin.isatty():
+    # A tty needs both ends: with stdout piped (vibe-sandbox | tee) an
+    # allocated tty would only add CR bytes to the captured output.
+    if sys.stdin.isatty() and sys.stdout.isatty():
         command += ["-t"]
     command += plan.args
     command += voice_args
@@ -964,7 +978,10 @@ def run_docker(command: list[str], verbose: bool) -> int:
     def forward(_signum: int, _frame: object) -> None:
         process.terminate()
 
-    previous = signal.signal(signal.SIGTERM, forward)
+    previous_term = signal.signal(signal.SIGTERM, forward)
+    # A closed terminal sends SIGHUP; without a handler the bridge directory
+    # in /tmp would be left behind and docker would not be shut down first.
+    previous_hup = signal.signal(signal.SIGHUP, forward)
     try:
         return _exit_status(process.wait())
     except KeyboardInterrupt:
@@ -976,7 +993,8 @@ def run_docker(command: list[str], verbose: bool) -> int:
             process.wait()
             return 130
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        signal.signal(signal.SIGHUP, previous_hup)
+        signal.signal(signal.SIGTERM, previous_term)
 
 
 # --- Ed25519 verification (RFC 8032) --------------------------------------
@@ -1176,9 +1194,14 @@ def _validate_python_script(source: str) -> None:
     if not first_line.startswith("#!") or "python" not in first_line:
         raise SandboxError("downloaded file is not a Python script, aborting update")
     try:
-        compile(source, "<vibe-sandbox-update>", "exec")
+        # feature_version pins the grammar to the oldest supported Python:
+        # the running interpreter would happily accept newer syntax and the
+        # installed script would then crash on older hosts.
+        ast.parse(source, feature_version=(3, 10))
     except SyntaxError as exc:
-        raise SandboxError(f"downloaded file does not compile: {exc}") from exc
+        raise SandboxError(
+            f"downloaded file does not parse as Python 3.10: {exc}"
+        ) from exc
 
 
 def _install_script(script_path: Path, source: str) -> None:
@@ -1204,6 +1227,10 @@ def _install_script(script_path: Path, source: str) -> None:
 
 
 def cmd_upgrade() -> int:
+    if os.geteuid() == 0:
+        raise SandboxError(
+            "refusing to upgrade as root; the script would end up owned by root"
+        )
     script_path = _installed_script_path()
     print(f"Checking for updates (installed: v{SCRIPT_VERSION})...")
 
@@ -1445,6 +1472,10 @@ def build_parser() -> argparse.ArgumentParser:
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = build_parser()
     args, extra = parser.parse_known_args(_join_docker_args(list(argv)))
+    # A leading '--' only ends THIS parser's option list; forwarding it would
+    # turn every following vibe flag into a positional argument.
+    if extra and extra[0] == "--":
+        extra = extra[1:]
     args.container_args = extra
     return args
 
