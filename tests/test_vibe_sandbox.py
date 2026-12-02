@@ -13,10 +13,15 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import pty
 import signal
+import socket
 import stat
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -547,6 +552,168 @@ class ExitStatusTests(unittest.TestCase):
         self.assertEqual(vs._exit_status(137), 137)
         self.assertEqual(vs._exit_status(-signal.SIGTERM), 128 + signal.SIGTERM)
         self.assertEqual(vs._exit_status(-signal.SIGKILL), 128 + signal.SIGKILL)
+
+
+class ClipboardBridgeTests(unittest.TestCase):
+    def test_mounts_env_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            bridge = vs.ClipboardBridge("xclip", run_dir, "/dev/null")
+            bridge._listen()
+            try:
+                self.assertTrue((run_dir / "vibe-paste").is_file())
+                self.assertTrue((run_dir / "wl-paste").is_file())
+                destinations = {dst: src for src, dst in bridge.docker_mounts()}
+                self.assertIn("/tmp/vibe-clipboard", destinations)
+                self.assertIn("/usr/local/bin/vibe-paste", destinations)
+                self.assertIn("/usr/local/bin/wl-paste", destinations)
+                env = bridge.docker_env("/workspace/vibe-pasted-images")
+                self.assertIn(
+                    "VIBE_CLIPBOARD_SOCKET=/tmp/vibe-clipboard/clip.sock", env
+                )
+                self.assertIn("VIBE_PASTE_DIR=/workspace/vibe-pasted-images", env)
+                self.assertIn("WAYLAND_DISPLAY=wayland-0", env)
+            finally:
+                bridge.close()
+            self.assertFalse(run_dir.exists())
+
+
+class WlPasteShimTests(unittest.TestCase):
+    """The embedded wl-paste stub against a fake bridge socket."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.sock_path = self.base / "bridge.sock"
+        self.shim = self.base / "wl-paste"
+        self.shim.write_text(vs.VIBE_CLIP_SOURCE, encoding="utf-8")
+        self.shim.chmod(0o755)
+        self.replies = None
+
+    @contextlib.contextmanager
+    def fake_bridge(self):
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(self.sock_path))
+        server.listen(4)
+        thread = threading.Thread(target=self._serve, args=(server,), daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            server.close()
+            thread.join(timeout=5)
+
+    def _serve(self, server):
+        try:
+            conn, _ = server.accept()
+        except OSError:
+            return
+        with conn:
+            request = b""
+            while b"\n" not in request:
+                chunk = conn.recv(256)
+                if not chunk:
+                    return
+                request += chunk
+            target = request.split(b"\n")[0].decode()
+            status, payload = self.replies(target)
+            conn.sendall(status + b"\n" + payload)
+
+    def run_shim(self, *args):
+        return subprocess.run(
+            [sys.executable, str(self.shim), *args],
+            env={**os.environ, "VIBE_CLIPBOARD_SOCKET": str(self.sock_path)},
+            capture_output=True,
+            timeout=30,
+        )
+
+    def test_list_types(self):
+        self.replies = lambda target: (b"OK", b"image/png\nimage/jpeg\n")
+        with self.fake_bridge():
+            result = self.run_shim("--list-types")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"image/png\nimage/jpeg\n")
+
+    def test_xclip_style_targets(self):
+        self.replies = lambda target: (b"OK", b"image/png\n")
+        with self.fake_bridge():
+            result = self.run_shim("-selection", "clipboard", "-t", "TARGETS", "-o")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"image/png\n")
+
+    def test_read_image(self):
+        self.replies = lambda target: (b"OK", b"\x89PNG-fake-bytes")
+        with self.fake_bridge():
+            result = self.run_shim("--type", "image/png")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"\x89PNG-fake-bytes")
+
+    def test_text_target_refused(self):
+        self.replies = lambda target: (b"OK", b"secret")
+        result = self.run_shim("--type", "text/plain")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+
+    def test_default_text_mode_refused(self):
+        result = self.run_shim()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+
+    def test_bridge_refusal(self):
+        self.replies = lambda target: (b"ERR", b"")
+        with self.fake_bridge():
+            result = self.run_shim("--type", "image/png")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+
+    def test_oversize_refused(self):
+        self.replies = lambda target: (b"BIG", b"")
+        with self.fake_bridge():
+            result = self.run_shim("--type", "image/png")
+        self.assertEqual(result.returncode, 1)
+
+    def test_unreachable_bridge(self):
+        result = self.run_shim("--type", "image/png")
+        self.assertEqual(result.returncode, 1)
+
+
+@unittest.skipUnless(hasattr(pty, "openpty"), "needs a pty")
+class TerminalInputGateTests(unittest.TestCase):
+    """The inotify gate must open on terminal reads and close after the window."""
+
+    def test_gate_tracks_tty_reads(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        tty_path = os.ttyname(slave)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(vs, "CLIPBOARD_RECENT_INPUT_SECONDS", 0.5):
+                bridge = vs.ClipboardBridge("xclip", Path(tmp), tty_path)
+                bridge._listen()
+                self.addCleanup(bridge.close)
+                self.assertIsNotNone(bridge._watch_fd)
+
+                def wait_for(expected, timeout=5.0):
+                    deadline = time.monotonic() + timeout
+                    while bridge._recently_used() is not expected:
+                        if time.monotonic() > deadline:
+                            self.fail(f"gate did not become {expected}")
+                        time.sleep(0.05)
+
+                # The start baseline expires: idle terminal closes the gate.
+                # (Writes need the newline: the pty line discipline is in
+                # canonical mode and delivers only complete lines.)
+                wait_for(False)
+                os.write(master, b"x\n")
+                os.read(slave, 8)
+                wait_for(True)
+                # No further reads: the gate closes again.
+                wait_for(False)
+                # Reading again re-opens it.
+                os.write(master, b"y\n")
+                os.read(slave, 8)
+                wait_for(True)
 
 
 if __name__ == "__main__":

@@ -87,9 +87,10 @@ default, and a `docker run` line that looks right. Then one real run against
 your Docker daemon covering the flags you touched — at minimum the workspace
 mount, `--volume` with `:ro`/`:rw`, and `--blacklist`.
 
-If you touched the clipboard bridge, also copy an image on the host, run
-`!vibe-paste` inside vibe, and confirm it prints an `@vibe-pasted-images/...`
-path that attaches the image. Check that `--no-clipboard` removes the command.
+If you touched the clipboard bridge, also copy an image on the host and check
+both frontends inside vibe: Ctrl+V should insert the image into the prompt,
+and `!vibe-paste` should print an `@vibe-pasted-images/...` path that attaches
+the image. Check that `--no-clipboard` removes both.
 
 ### 4. Sign
 

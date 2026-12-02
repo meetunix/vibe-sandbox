@@ -55,7 +55,7 @@ The workspace is mounted into the container at `/workspace/<directory-name>` and
 | `--config-dir TEXT`            | Vibe configuration directory for this session (default: `~/.vibe-sandbox`)     |
 | `--gpus`                       | Shorthand for `--docker-arg=--gpus=all`                                        |
 | `--voice`                      | Pass host audio devices into the container and enable voice mode               |
-| `--no-clipboard`               | Don't expose the host clipboard to the container                               |
+| `--no-clipboard`               | Don't expose the host clipboard to the container; disables Ctrl+V image paste and `vibe-paste` |
 | `--version`                    | Print the script version                                                       |
 | `--help`                       | Print the help                                                                 |
 
@@ -273,19 +273,26 @@ Inside the vibe session, open `/voice` and press `Ctrl+T` to start/stop recordin
 
 ## Pasting images
 
-vibe's own Ctrl+V image paste is compiled out on Linux: `paste_image::is_supported()`
-is `cfg!(target_os = "macos")`, so neither the key binding nor `/paste-image`
-exists in the container — on any host, because the container always runs Linux.
-`vibe-paste` works around that without handing the container your display server.
+The container never sees the display server, so nothing inside it can read the
+host clipboard on its own — and mounting the display server in would let
+anything in the container keylog and screenshot the desktop. Instead
+`vibe-sandbox` runs a small bridge on the host that serves clipboard images
+into the sandbox over a per-session unix socket, wired into vibe in two ways:
 
-Copy an image on the host, then run this inside vibe:
+**Ctrl+V pastes images.** Current vibe releases include Linux clipboard paste
+and call `wl-paste` when a Wayland display is set. The bridge mounts a
+`wl-paste` stub into the container and sets `WAYLAND_DISPLAY`, so vibe's own
+Ctrl+V finds a "clipboard tool" and pastes the image straight into the prompt.
+With text on the clipboard Ctrl+V finds nothing — the bridge never serves
+text — so paste text with your terminal, as always.
+
+**`!vibe-paste` pastes explicitly.** It writes the image into
+`/workspace/vibe-pasted-images/` — beside the project, never inside it — and
+prints an `@` mention:
 
 ```plain
 !vibe-paste
 ```
-
-It writes the image into `/workspace/vibe-pasted-images/` — beside the project,
-never inside it — and prints an `@` mention:
 
 ```plain
 @vibe-pasted-images/clipboard-20251119T204500.png
@@ -294,23 +301,21 @@ never inside it — and prints an `@` mention:
 Type `@` and let the file autocomplete, or paste the printed path. vibe turns
 the mention into an image attachment.
 
-The command talks to a small bridge that `vibe-sandbox` runs on the host. The
-container never reaches the display server; it asks the bridge for one image
-over a per-session unix socket. The bridge:
+The bridge:
 
 - serves only `image/*` reads, never text or arbitrary clipboard content
 - answers only while this session's terminal has seen input in the last 30
-  seconds, so an abandoned sandbox cannot help itself. This gate reads the
-  terminal's access time, which `relatime` mounts (the Linux default) update
-  lazily; it is a brake, not focus detection, and an abandoned sandbox may
-  keep access for longer than 30 seconds on such systems.
+  seconds, so an abandoned sandbox cannot help itself. The gate watches the
+  terminal with inotify: the docker CLI reads your terminal exactly when you
+  type, and every such read re-arms the window. Coarse: a brake, not focus
+  detection.
 - caps a request at 256 bytes and an image at 10 MiB
 - lives in a `0700` directory with a `0600` socket, mounted read-only
 
 The host needs `wl-clipboard` (Wayland) or `xclip` (X11) — a Linux host: on
 macOS, Docker Desktop cannot forward unix sockets through its file sharing,
 so the bridge stays off there. Without either the bridge stays off and
-`vibe-paste` is unavailable; everything else works as usual. `--no-clipboard`
+pasting is unavailable; everything else works as usual. `--no-clipboard`
 turns it off explicitly.
 
 ## Verbose

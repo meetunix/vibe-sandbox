@@ -11,6 +11,7 @@ import ast
 import base64
 import binascii
 import contextlib
+import ctypes
 import hashlib
 import os
 import posixpath
@@ -22,6 +23,7 @@ import shutil
 import signal
 import socket
 import string
+import struct
 import subprocess
 import sys
 import tempfile
@@ -37,7 +39,7 @@ try:
 except ImportError:  # non-POSIX host
     grp = None  # type: ignore[assignment]
 
-SCRIPT_VERSION = "2.1.0"
+SCRIPT_VERSION = "2.2.0"
 SCRIPT_URL = "https://codeberg.org/nachtsieb/vibe-sandbox/raw/branch/main/vibe-sandbox"
 SIGNATURE_URL = SCRIPT_URL + ".sig"
 IMAGE = "nachtsieb/vibe-sandbox:latest"
@@ -68,6 +70,7 @@ MAX_SIGNATURE_BYTES = 4096
 CLIPBOARD_SOCKET_DIR = "/tmp/vibe-clipboard"
 CLIPBOARD_SOCKET = CLIPBOARD_SOCKET_DIR + "/clip.sock"
 CLIPBOARD_BIN = "/usr/local/bin/vibe-paste"
+CLIPBOARD_CLIP_BIN = "/usr/local/bin/wl-paste"
 CLIPBOARD_PASTE_DIRNAME = "vibe-pasted-images"
 CLIPBOARD_TARGETS = "TARGETS"
 CLIPBOARD_MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -75,10 +78,15 @@ CLIPBOARD_MAX_REQUEST_BYTES = 256
 CLIPBOARD_MAX_TARGETS_BYTES = 4096
 CLIPBOARD_TOOL_TIMEOUT = 2.0
 CLIPBOARD_EMPTY_CACHE_SECONDS = 1.0
-# A tty's atime advances when a read returns data, so an abandoned sandbox goes
-# idle while the one being typed into does not. Coarse: a brake, not focus detection.
+# How recently the session terminal must have been read (the docker CLI
+# reads it exactly when the user types) for the bridge to keep serving.
+# Coarse: a brake, not focus detection.
 CLIPBOARD_RECENT_INPUT_SECONDS = 30.0
 CLIPBOARD_IMAGE_MIME = re.compile(r"image/[A-Za-z0-9][A-Za-z0-9.+-]{0,63}")
+
+# inotify values (linux/in.h) for the terminal-input gate.
+_IN_ACCESS = 0x00000001
+_IN_NONBLOCK = 0o4000
 
 # Host paths that must never be bind-mounted into the container.
 FORBIDDEN_MOUNT_ROOTS = (Path("/proc"), Path("/sys"), Path("/dev"))
@@ -532,12 +540,14 @@ def resolve_config_dir(raw: str | None) -> Path:
 
 # --- clipboard bridge -----------------------------------------------------
 #
-# vibe compiles clipboard image paste out on Linux (paste_image::is_supported is
-# cfg!(target_os = "macos")), so nothing in the container can read the host
-# clipboard on its own. Instead of mounting the display server in -- which on X11
-# would let anything in the container keylog and screenshot the desktop -- a stub
-# `vibe-paste` asks this process for one image over a unix socket. Only image
-# reads are served, and only while this session's terminal has seen recent input.
+# The container never reaches the display server, so nothing in it can reach
+# the host clipboard on its own - mounting the display server in instead would
+# let anything in the container keylog and screenshot the desktop. The bridge
+# serves the host clipboard's images over a per-session unix socket, through
+# two frontends: a `vibe-paste` script for explicit pastes, and a `wl-paste`
+# stub paired with WAYLAND_DISPLAY, so vibe's own Ctrl+V finds a "clipboard
+# tool" inside the sandbox. Only image reads are served, and only while this
+# session's terminal has seen recent input.
 
 VIBE_PASTE_SOURCE = r'''#!/usr/bin/env python3
 """Copy the host clipboard image into the workspace and print its @ mention."""
@@ -639,6 +649,90 @@ def main():
 sys.exit(main())
 '''
 
+VIBE_CLIP_SOURCE = r'''#!/usr/bin/env python3
+"""Minimal wl-paste backed by the vibe-sandbox clipboard bridge.
+
+vibe enables its Linux clipboard paste when a Wayland display is set and
+wl-paste is on PATH; the sandbox provides this wl-paste so Ctrl+V works
+inside the container. Only image/* targets are served; text reads fail
+like an empty clipboard, because the bridge never serves text.
+"""
+
+import os
+import socket
+import sys
+
+MAX_BYTES = 10 * 1024 * 1024
+
+
+def ask(target):
+    sock_path = os.environ.get("VIBE_CLIPBOARD_SOCKET")
+    if not sock_path:
+        return b"ERR", b""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(10)
+        sock.connect(sock_path)
+        sock.sendall(target.encode() + b"\n")
+        sock.shutdown(socket.SHUT_WR)
+        reply = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            reply += chunk
+    status, _, payload = reply.partition(b"\n")
+    return status, payload
+
+
+def fail(message):
+    print(f"wl-paste: {message}", file=sys.stderr)
+    return 1
+
+
+def print_types(payload):
+    if payload:
+        sys.stdout.write(payload.decode("utf-8", "replace"))
+        return 0
+    return fail("no image on the clipboard")
+
+
+def main():
+    args = sys.argv[1:]
+    if "--list-types" in args or "-l" in args:
+        status, payload = ask("TARGETS")
+        if status != b"OK":
+            return fail("no image on the clipboard")
+        return print_types(payload)
+
+    mime = None
+    index = 0
+    while index + 1 < len(args):
+        if args[index] in ("--type", "-t"):
+            mime = args[index + 1]
+            break
+        index += 1
+    if mime == "TARGETS":
+        status, payload = ask("TARGETS")
+        if status != b"OK":
+            return fail("no image on the clipboard")
+        return print_types(payload)
+    if mime is None:
+        return fail("text targets are not served in the sandbox")
+    if not mime.startswith("image/"):
+        return fail(f"refusing non-image target {mime!r}")
+
+    status, payload = ask(mime)
+    if status != b"OK" or not payload:
+        return fail("no image on the clipboard")
+    if len(payload) > MAX_BYTES:
+        return fail(f"image is {len(payload)} bytes, the limit is {MAX_BYTES}")
+    sys.stdout.buffer.write(payload)
+    return 0
+
+
+sys.exit(main())
+'''
+
 
 def _capture(command: list[str], limit: int) -> bytes | None:
     """Run a host clipboard command, reading at most limit + 1 bytes of output."""
@@ -715,6 +809,8 @@ class ClipboardBridge:
         self._socket_path = run_dir / "clip.sock"
         self._no_image_until = 0.0
         self._closed = False
+        self._last_input = time.monotonic()
+        self._watch_fd: int | None = None
         self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 
     @classmethod
@@ -747,13 +843,65 @@ class ClipboardBridge:
         return bridge
 
     def _listen(self) -> None:
-        shim = self._run_dir / "vibe-paste"
-        shim.write_text(VIBE_PASTE_SOURCE, encoding="utf-8")
-        shim.chmod(0o755)
+        for name, source in (
+            ("vibe-paste", VIBE_PASTE_SOURCE),
+            ("wl-paste", VIBE_CLIP_SOURCE),
+        ):
+            shim = self._run_dir / name
+            shim.write_text(source, encoding="utf-8")
+            shim.chmod(0o755)
         self._server.bind(str(self._socket_path))
         self._socket_path.chmod(0o600)
         self._server.listen(4)
+        self._watch_tty()
         threading.Thread(target=self._accept_loop, daemon=True).start()
+
+    def _watch_tty(self) -> None:
+        """Track reads of the session terminal with inotify.
+
+        A tty's atime never advances on modern relatime mounts (verified on
+        Linux 6.12: reads leave it frozen), so an atime-based gate cannot
+        work reliably. IN_ACCESS fires on every successful read of the tty,
+        and the docker CLI reads it exactly when the user types.
+        """
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.inotify_init1.argtypes = [ctypes.c_int]
+            libc.inotify_add_watch.argtypes = [
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint32,
+            ]
+            fd = libc.inotify_init1(_IN_NONBLOCK)
+            if fd < 0:
+                return
+            if libc.inotify_add_watch(fd, self._tty.encode(), _IN_ACCESS) < 0:
+                os.close(fd)
+                return
+        except (OSError, ValueError, AttributeError):
+            return
+        self._watch_fd = fd
+        threading.Thread(target=self._input_loop, args=(fd,), daemon=True).start()
+
+    def _input_loop(self, fd: int) -> None:
+        while not self._closed:
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.5)
+                if not ready:
+                    continue
+                data = os.read(fd, 4096)
+                if not data:
+                    return
+                offset = 0
+                while offset + 16 <= len(data):
+                    _wd, mask, _cookie, length = struct.unpack(
+                        "iIII", data[offset : offset + 16]
+                    )
+                    offset += 16 + length
+                    if mask & _IN_ACCESS:
+                        self._last_input = time.monotonic()
+            except OSError:
+                return
 
     def _accept_loop(self) -> None:
         while not self._closed:
@@ -808,6 +956,12 @@ class ClipboardBridge:
         return b"OK", data
 
     def _recently_used(self) -> bool:
+        if self._watch_fd is not None:
+            return (
+                time.monotonic() - self._last_input
+                <= CLIPBOARD_RECENT_INPUT_SECONDS
+            )
+        # Fallback for hosts without inotify: the historical atime gate.
         try:
             idle = time.time() - os.stat(self._tty).st_atime
         except OSError:
@@ -836,16 +990,24 @@ class ClipboardBridge:
         return [
             (self._run_dir, CLIPBOARD_SOCKET_DIR),
             (self._run_dir / "vibe-paste", CLIPBOARD_BIN),
+            (self._run_dir / "wl-paste", CLIPBOARD_CLIP_BIN),
         ]
 
     def docker_env(self, paste_dir: str) -> list[str]:
+        # vibe enables its Linux clipboard paste when a Wayland display is
+        # present; the mounted wl-paste stub is that "display's" paste tool.
         return [
             f"VIBE_CLIPBOARD_SOCKET={CLIPBOARD_SOCKET}",
             f"VIBE_PASTE_DIR={paste_dir}",
+            "WAYLAND_DISPLAY=wayland-0",
         ]
 
     def close(self) -> None:
         self._closed = True
+        if self._watch_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self._watch_fd)
+            self._watch_fd = None
         with contextlib.suppress(OSError):
             self._server.close()
         shutil.rmtree(self._run_dir, ignore_errors=True)
@@ -1450,8 +1612,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-clipboard",
         action="store_true",
         help=(
-            "Don't expose the host clipboard to the container; disables the "
-            "vibe-paste command"
+            "Don't expose the host clipboard to the container; disables "
+            "Ctrl+V image paste and the vibe-paste command"
         ),
     )
     parser.add_argument(
