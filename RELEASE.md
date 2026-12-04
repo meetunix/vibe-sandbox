@@ -49,11 +49,14 @@ The private key is covered by `.gitignore`; double-check before your first
 `./release.sh <VERSION>` automates this flow: it bumps the version, runs the
 checks, fetches the signing key from the pass store
 (`pass show vibe-sandbox/release-key`; `--key FILE` signs with a local PEM
-instead), writes `vibe-sandbox.sig`, and verifies it. `--commit` commits both
-files, `--push` also pushes branch main. Re-running with the same version
-skips the bump and re-signs — the repair after editing the script
-post-signature. Steps 2 (docs), 7 (served bytes) and 8 (rollout) remain
-manual. The steps below describe what the script does, for signing by hand.
+instead), writes `vibe-sandbox.sig`, verifies it, and stages both release
+files. `--commit` commits them and tags the release commit with the version,
+`--push` also pushes branch main (the tag stays local; `git push origin
+<VERSION>` publishes it). Re-running with the same version skips the bump
+and re-signs — the repair after editing the script post-signature; an
+existing tag is not moved automatically, move it with `git tag -f`. Steps 2
+(docs), 7 (served bytes) and 8 (rollout) remain manual. The steps below
+describe what the script does, for signing by hand.
 
 ### 1. Bump the version
 
@@ -121,16 +124,20 @@ Expected:
 
 If it fails, the file changed after signing. Go back to step 4.
 
-### 6. Commit and push
+### 6. Commit, tag and push
 
 ```bash
 git add vibe-sandbox vibe-sandbox.sig README.md
 git commit -m "release: vibe-sandbox 2.1.0"
-git push origin main
+git tag 2.1.0
+git push origin main 2.1.0
 ```
 
 Both files must land in the same commit. A `.sig` that does not match the
-script makes every client's upgrade fail closed.
+script makes every client's upgrade fail closed. `./release.sh --commit`
+does the add, commit and tag for the two release files; stage `README.md`
+yourself when the docs changed. `--push` does not push the tag; push it as
+shown.
 
 ### 7. Verify what is actually served
 
@@ -202,6 +209,7 @@ the private key belongs offline.
 | `malformed signature file: expected 64 bytes` | truncated or re-wrapped base64 |
 | `Already up to date (vX.Y.Z)` | version not bumped |
 | `Installed vX is newer than vY; not downgrading` | version lowered |
+| `tag X already exists ...` | version re-released while the tag exists; move it with `git tag -f X` |
 | `could not download ...` | network problem, or the raw URL moved |
 
 ## Notes
