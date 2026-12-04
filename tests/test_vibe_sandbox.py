@@ -81,18 +81,87 @@ class VolumeTests(unittest.TestCase):
         self.file.write_text("x")
 
     def test_plain_directory_defaults_ro(self):
-        self.assertEqual(vs.parse_volume(str(self.dir)), (self.dir, "ro"))
+        self.assertEqual(vs.parse_volume(str(self.dir)), (self.dir, None, "ro"))
 
     def test_explicit_modes(self):
-        self.assertEqual(vs.parse_volume(f"{self.dir}:ro"), (self.dir, "ro"))
-        self.assertEqual(vs.parse_volume(f"{self.dir}:rw"), (self.dir, "rw"))
+        self.assertEqual(vs.parse_volume(f"{self.dir}:ro"), (self.dir, None, "ro"))
+        self.assertEqual(vs.parse_volume(f"{self.dir}:rw"), (self.dir, None, "rw"))
 
     def test_regular_file_allowed(self):
-        self.assertEqual(vs.parse_volume(str(self.file)), (self.file, "ro"))
+        self.assertEqual(vs.parse_volume(str(self.file)), (self.file, None, "ro"))
 
-    def test_custom_mountpoint_rejected(self):
+    def test_custom_destination(self):
+        self.assertEqual(
+            vs.parse_volume(f"{self.dir}:/etc/ldap"), (self.dir, "/etc/ldap", "ro")
+        )
+        self.assertEqual(
+            vs.parse_volume(f"{self.dir}:/etc/ldap:ro"), (self.dir, "/etc/ldap", "ro")
+        )
+        self.assertEqual(
+            vs.parse_volume(f"{self.dir}:/etc/ldap:rw"), (self.dir, "/etc/ldap", "rw")
+        )
+
+    def test_destination_normalised(self):
+        self.assertEqual(
+            vs.parse_volume(f"{self.dir}:/etc//ldap/"), (self.dir, "/etc/ldap", "ro")
+        )
+
+    def test_relative_destination_rejected(self):
         with self.assertRaises(vs.SandboxError):
-            vs.parse_volume("/host/path:/opt/target:ro")
+            vs.parse_volume(f"{self.dir}:etc/ldap")
+
+    def test_bad_mode_rejected(self):
+        with self.assertRaises(vs.SandboxError):
+            vs.parse_volume(f"{self.dir}:/etc/ldap:rx")
+
+    def test_root_destination_rejected(self):
+        with self.assertRaises(vs.SandboxError):
+            vs.parse_volume(f"{self.dir}:/")
+        with self.assertRaises(vs.SandboxError):
+            vs.parse_volume(f"{self.dir}:/etc/..")
+
+    def test_forbidden_destination_rejected(self):
+        with self.assertRaises(vs.SandboxError):
+            vs.parse_volume(f"{self.dir}:/proc/1")
+
+    def test_protected_destination_rejected(self):
+        for destination in (
+            "/etc",
+            "/tmp",
+            "/usr",
+            "/usr/local/bin",
+            "/workspace",
+            "/home",
+            "/home/vibe-user",
+            "/home/vibe-user/.vibe",
+        ):
+            with self.assertRaises(vs.SandboxError):
+                vs.parse_volume(f"{self.dir}:{destination}")
+
+    def test_leading_slashes_not_a_bypass(self):
+        # posixpath.normpath keeps exactly two leading slashes (POSIX), so
+        # '//etc' must not slip past the '/' and '/etc' checks.
+        for destination in (
+            "//etc",
+            "///etc",
+            "//proc/self",
+            "//home/vibe-user",
+            "//",
+        ):
+            with self.assertRaises(vs.SandboxError):
+                vs.parse_volume(f"{self.dir}:{destination}")
+
+    def test_protected_destination_subdirectories_allowed(self):
+        for destination in (
+            "/etc/ldap",
+            "/home/vibe-user/extra",
+            "/home/vibe-user/.vibe/plugins",
+            "/workspace/other",
+        ):
+            self.assertEqual(
+                vs.parse_volume(f"{self.dir}:{destination}"),
+                (self.dir, destination, "ro"),
+            )
 
     def test_root_rejected(self):
         with self.assertRaises(vs.SandboxError):
@@ -538,6 +607,36 @@ class BuildDockerCommandTests(unittest.TestCase):
             ]
         )
         self.assertIn(f"{other}:/workspace/other:rw", cmd)
+
+    def test_volume_custom_destination(self):
+        other = self.base / "ldap"
+        other.mkdir()
+        cmd = self.build(
+            [
+                "--workspace",
+                str(self.ws),
+                "--config-dir",
+                str(self.cfg),
+                "--volume",
+                f"{other}:/etc/ldap:ro",
+            ]
+        )
+        self.assertIn(f"{other}:/etc/ldap:ro", cmd)
+
+    def test_volume_destination_workspace_taken(self):
+        other = self.base / "other"
+        other.mkdir()
+        with self.assertRaises(vs.SandboxError):
+            self.build(
+                [
+                    "--workspace",
+                    str(self.ws),
+                    "--config-dir",
+                    str(self.cfg),
+                    "--volume",
+                    f"{other}:/workspace/proj",
+                ]
+            )
 
     def test_gpus_shorthand(self):
         cmd = self.build(

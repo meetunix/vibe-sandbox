@@ -92,6 +92,30 @@ _IN_NONBLOCK = 0o4000
 FORBIDDEN_MOUNT_ROOTS = (Path("/proc"), Path("/sys"), Path("/dev"))
 DOCKER_SOCKETS = frozenset({Path("/var/run/docker.sock"), Path("/run/docker.sock")})
 
+# Container paths a custom --volume destination must not shadow: the image's
+# tooling, the user mapping and the session's own mounts live there. Only
+# exact matches are refused; subdirectories stay mountable (/etc/ldap under
+# /etc, /home/vibe-user/plugins under the home directory).
+PROTECTED_DESTINATIONS = (
+    Path("/bin"),
+    Path("/sbin"),
+    Path("/lib"),
+    Path("/lib32"),
+    Path("/lib64"),
+    Path("/etc"),
+    Path("/root"),
+    Path("/run"),
+    Path("/tmp"),
+    Path("/usr"),
+    Path("/usr/local"),
+    Path("/usr/local/bin"),
+    Path("/var"),
+    Path("/workspace"),
+    Path("/home"),
+    Path(CONTAINER_HOME),
+    Path(CONTAINER_VIBE_HOME),
+)
+
 # Home entries whose exposure is worth a warning when mounted.
 SENSITIVE_HOME_ENTRIES = (
     ".ssh",
@@ -235,18 +259,56 @@ class MountPlan:
         self._destinations[destination] = source
 
 
-def parse_volume(spec: str) -> tuple[Path, str]:
-    """Split '<host-path>[:ro|:rw]' into a resolved host path and an access mode."""
-    path_part, mode = spec, "ro"
-    head, separator, tail = spec.rpartition(":")
-    if separator and tail in ("ro", "rw"):
-        path_part, mode = head, tail
+def validate_volume_destination(destination: str, spec: str) -> str:
+    """Check a custom container mountpoint and return it in normal form."""
+    if not destination.startswith("/"):
+        raise SandboxError(
+            f"invalid volume destination {destination!r} in {spec!r}: "
+            "the container path must be absolute, like '/etc/ldap'"
+        )
+    # posixpath.normpath keeps exactly two leading slashes (POSIX special
+    # case), which would bypass the checks below ('//etc' is not '/etc');
+    # collapse them first.
+    normalised = posixpath.normpath("/" + destination.lstrip("/"))
+    resolved = Path(normalised)
+    reject_forbidden_mount(resolved, "a volume destination")
+    for protected in PROTECTED_DESTINATIONS:
+        if resolved == protected:
+            raise SandboxError(
+                f"refusing to mount at {normalised}: it is reserved by the "
+                "sandbox; mount into a subdirectory instead"
+            )
+    return normalised
+
+
+def parse_volume(spec: str) -> tuple[Path, str | None, str]:
+    """Split '<host>[:<container>[:ro|rw]]' into host path, destination, mode.
+
+    The destination is None for the short forms '<path>' and '<path>:ro|rw',
+    which mount at /workspace/<name>.
+    """
+    parts = spec.split(":")
+    if len(parts) == 1:
+        path_part, destination, mode = parts[0], None, "ro"
+    elif len(parts) == 2:
+        if parts[1] in ("ro", "rw"):
+            path_part, destination, mode = parts[0], None, parts[1]
+        else:
+            path_part, destination, mode = parts[0], parts[1], "ro"
+    elif len(parts) == 3:
+        path_part, destination, mode = parts
+    else:
+        raise SandboxError(
+            f"invalid volume {spec!r}: expected "
+            "'<host-path>[:<container-path>][:ro|rw]'"
+        )
     if not path_part:
         raise SandboxError(f"invalid volume {spec!r}: host path must not be empty")
-    if ":" in path_part:
+    if destination is not None:
+        destination = validate_volume_destination(destination, spec)
+    if mode not in ("ro", "rw"):
         raise SandboxError(
-            f"invalid volume {spec!r}: only ':ro' or ':rw' may follow the host path, "
-            "custom mountpoints are not permitted"
+            f"invalid volume {spec!r}: the access mode must be 'ro' or 'rw', not {mode!r}"
         )
 
     try:
@@ -267,7 +329,7 @@ def parse_volume(spec: str) -> tuple[Path, str]:
         raise SandboxError(
             f"refusing to mount {resolved}: only regular files and directories are allowed"
         )
-    return resolved, mode
+    return resolved, destination, mode
 
 
 def add_timezone_mounts(plan: MountPlan) -> None:
@@ -1046,14 +1108,17 @@ def build_docker_command(
     add_timezone_mounts(plan)
 
     for spec in args.volume:
-        source, mode = parse_volume(spec)
+        source, destination, mode = parse_volume(spec)
         if source == config_dir or config_dir in source.parents:
             raise SandboxError(
-                f"refusing to mount the configuration directory {config_dir} into the workspace"
+                f"refusing to mount the configuration directory {config_dir} "
+                "via --volume: it is already mounted as ~/.vibe"
             )
         if is_sensitive_path(source):
             warn(f"mounting sensitive host path {source} into the container ({mode})")
-        plan.bind(source, f"{CONTAINER_WORKSPACE}/{source.name}", mode)
+        if destination is None:
+            destination = f"{CONTAINER_WORKSPACE}/{source.name}"
+        plan.bind(source, destination, mode)
 
     add_ssh_mounts(plan, args.ssh_key)
     if args.kubernetes:
@@ -1521,8 +1586,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help=(
-            "Additional path to mount at /workspace/<name>, optionally suffixed with "
-            ":ro (default) or :rw; custom mountpoints are not permitted"
+            "Host path to mount: '<path>' mounts at /workspace/<name>, "
+            "'<path>:<container-path>' mounts at an arbitrary container "
+            "path; append ':ro' (default) or ':rw' to either form"
         ),
     )
     parser.add_argument(

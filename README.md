@@ -101,9 +101,15 @@ Optionally, an access mode can be appended:
 vibe-sandbox --volume /host/path/to/project_hell:rw
 ```
 
-Custom container mountpoints are not permitted. Specifying a target path (e.g. `--volume /host/path:/opt/path:ro`) is rejected with an error. The host path must exist — the script does not create missing directories.
+A custom container mountpoint can be given as a second path, with an optional access mode as the third part:
 
-The following paths are refused outright:
+```plain
+vibe-sandbox --volume /etc/ldap:/etc/ldap:ro
+```
+
+The container path must be absolute (`/etc/ldap`, not `etc/ldap`). Like the short form, it defaults to `:ro`. The host path must exist — the script does not create missing directories.
+
+The following host paths are refused outright:
 
 - `/`, `/proc`, `/sys`, `/dev` and anything below them
 - the Docker socket (`/var/run/docker.sock`, `/run/docker.sock`)
@@ -111,6 +117,17 @@ The following paths are refused outright:
 - the configuration directory, and anything inside it
 - a path whose name collides with the workspace or another volume, since both
   would land on the same container path
+
+The following container paths are refused as mountpoints:
+
+- `/`, `/proc`, `/sys`, `/dev` and anything below them
+- `/bin`, `/sbin`, `/lib*`, `/etc`, `/root`, `/run`, `/tmp`, `/usr`, `/usr/local`,
+  `/usr/local/bin`, `/var`, `/workspace`, `/home`, `/home/vibe-user` and
+  `/home/vibe-user/.vibe` — the image's tooling, the user mapping and the
+  session's own mounts live there; subdirectories stay mountable, so
+  `/etc/ldap` works while `/etc` does not
+- any destination already claimed by the workspace, the configuration
+  directory, `--ssh-key`, `--kubernetes`, `--blacklist` or another volume
 
 Mounting your home directory or a credential directory (`~/.ssh`, `~/.gnupg`,
 `~/.aws`, `~/.kube`, `~/.docker`, `~/.config`, `~/.vibe`, `~/.vibe-sandbox`)
