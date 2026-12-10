@@ -39,7 +39,7 @@ try:
 except ImportError:  # non-POSIX host
     grp = None  # type: ignore[assignment]
 
-SCRIPT_VERSION = "2.3.1"
+SCRIPT_VERSION = "2.3.2"
 SCRIPT_URL = "https://codeberg.org/nachtsieb/vibe-sandbox/raw/branch/main/vibe-sandbox"
 SIGNATURE_URL = SCRIPT_URL + ".sig"
 IMAGE = "nachtsieb/vibe-sandbox:latest"
@@ -461,7 +461,7 @@ def add_voice_args(plan: MountPlan, uid: int) -> list[str]:
     pulse = runtime_dir / "pulse"
     if pulse.is_dir():
         plan.bind(pulse, f"/run/user/{uid}/pulse", "rw")
-        args += ["-e", f"PULSE_SERVER=unix:/run/user/{uid}/pulse"]
+        args += ["-e", f"PULSE_SERVER=unix:/run/user/{uid}/pulse/native"]
         audio_found = True
 
     if audio_found:

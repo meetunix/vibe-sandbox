@@ -277,6 +277,25 @@ class EnvArgsTests(unittest.TestCase):
             vs.add_env_args(["1BAD=x"])
 
 
+class VoiceArgsTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.runtime = Path(self._tmp.name)
+        (self.runtime / "pulse").mkdir()
+
+    def test_pulse_server_points_at_native_socket(self):
+        # libpulse takes PULSE_SERVER as the socket *file* path; it does
+        # not append "native" to a directory path.
+        plan = vs.MountPlan()
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.runtime)}):
+            args = vs.add_voice_args(plan, 1000)
+        self.assertIn("PULSE_SERVER=unix:/run/user/1000/pulse/native", args)
+        self.assertIn(f"{self.runtime / 'pulse'}:/run/user/1000/pulse:rw", plan.args)
+        self.assertIn("XDG_RUNTIME_DIR=/run/user/1000", args)
+        self.assertIn("VIBE_VOICE_MODE_ENABLED=true", args)
+
+
 class DockerArgsTests(unittest.TestCase):
     def test_shlex_split(self):
         self.assertEqual(
