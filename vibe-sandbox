@@ -39,7 +39,7 @@ try:
 except ImportError:  # non-POSIX host
     grp = None  # type: ignore[assignment]
 
-SCRIPT_VERSION = "2.3.2"
+SCRIPT_VERSION = "2.4.0"
 SCRIPT_URL = "https://codeberg.org/nachtsieb/vibe-sandbox/raw/branch/main/vibe-sandbox"
 SIGNATURE_URL = SCRIPT_URL + ".sig"
 IMAGE = "nachtsieb/vibe-sandbox:latest"
@@ -1078,6 +1078,23 @@ class ClipboardBridge:
 def build_docker_command(
     args: argparse.Namespace, bridge: ClipboardBridge | None = None
 ) -> list[str]:
+    if args.acp:
+        if args.resume:
+            raise SandboxError(
+                "--acp cannot use --resume: an ACP client lists and resumes "
+                "sessions over the protocol"
+            )
+        if args.container_args:
+            raise SandboxError(
+                "--acp takes no extra arguments: arguments after -- belong "
+                "to the interactive vibe CLI"
+            )
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            warn(
+                "--acp expects an ACP client on the other end of the stdio "
+                "pipes; started from a terminal, nothing speaks the protocol"
+            )
+
     uid = os.getuid()
     gid = os.getgid()
 
@@ -1104,6 +1121,10 @@ def build_docker_command(
 
     plan = MountPlan()
     plan.bind(workspace, workspace_dest, "rw")
+    if args.acp:
+        # ACP clients address files by host path; mount the workspace at its
+        # own host path so those paths resolve inside the container.
+        plan.bind(workspace, str(workspace), "rw")
     plan.bind(config_dir, CONTAINER_VIBE_HOME, "rw")
     add_timezone_mounts(plan)
 
@@ -1124,6 +1145,10 @@ def build_docker_command(
     if args.kubernetes:
         add_kubernetes_mount(plan)
     add_blacklist_mounts(plan, workspace, workspace_dest, args.blacklist)
+    if args.acp and args.blacklist:
+        # The workspace is also visible at its host path in ACP mode; hide
+        # the blacklisted directories there too.
+        add_blacklist_mounts(plan, workspace, str(workspace), args.blacklist)
 
     if bridge is not None:
         for source, destination in bridge.docker_mounts():
@@ -1150,10 +1175,16 @@ def build_docker_command(
     ]
     if not args.no_pull:
         command += ["--pull", "always"]
+    if args.acp:
+        # The image's ENTRYPOINT is 'entrypoint.sh vibe'; ACP mode replaces it
+        # with the bare entrypoint so the command after the image runs through
+        # the same user mapping, HOME and VIBE_HOME setup.
+        command += ["--entrypoint", "/usr/local/bin/entrypoint.sh"]
     command += ["-i"]
     # A tty needs both ends: with stdout piped (vibe-sandbox | tee) an
-    # allocated tty would only add CR bytes to the captured output.
-    if sys.stdin.isatty() and sys.stdout.isatty():
+    # allocated tty would only add CR bytes to the captured output. ACP mode
+    # keeps the container on plain pipes: the client owns both ends.
+    if not args.acp and sys.stdin.isatty() and sys.stdout.isatty():
         command += ["-t"]
     command += plan.args
     command += voice_args
@@ -1172,6 +1203,11 @@ def build_docker_command(
         command += ["--gpus=all"]
 
     command += [IMAGE]
+
+    if args.acp:
+        # vibe-acp takes no CLI flags; the ACP client drives the session.
+        command += ["vibe-acp"]
+        return command
 
     # Start at the mount root: the project sits at /workspace/<name> and pasted
     # images at /workspace/vibe-pasted-images, so neither lands in the repository.
@@ -1607,6 +1643,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume",
         action="store_true",
         help="Resume the most recent session",
+    )
+    parser.add_argument(
+        "--acp",
+        action="store_true",
+        help=(
+            "Run vibe-acp, the Agent Client Protocol server, instead of the "
+            "interactive CLI, for ACP clients such as JetBrains Air. Mounts "
+            "the workspace additionally at its own host path so the client's "
+            "paths resolve inside the container"
+        ),
     )
     parser.add_argument(
         "-b",

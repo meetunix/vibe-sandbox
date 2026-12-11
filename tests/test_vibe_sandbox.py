@@ -356,7 +356,11 @@ class ParseArgsTests(unittest.TestCase):
         self.assertEqual(args.cpus, "2.0")
         self.assertFalse(args.resume)
         self.assertFalse(args.gpus)
+        self.assertFalse(args.acp)
         self.assertEqual(args.container_args, [])
+
+    def test_acp_flag(self):
+        self.assertTrue(vs.parse_args(["--acp"]).acp)
 
 
 class Ed25519Tests(unittest.TestCase):
@@ -559,6 +563,74 @@ class BuildDockerCommandTests(unittest.TestCase):
         )
         after = cmd[cmd.index(self.IMAGE) + 1 :]
         self.assertEqual(after, ["--workdir", "/workspace", "--continue", "--agent", "ask"])
+
+    def test_acp_mode_entrypoint_and_command(self):
+        cmd = self.build(
+            ["--acp", "--workspace", str(self.ws), "--config-dir", str(self.cfg)]
+        )
+        self.assertEqual(cmd[cmd.index("--entrypoint") + 1], "/usr/local/bin/entrypoint.sh")
+        after = cmd[cmd.index(self.IMAGE) + 1 :]
+        self.assertEqual(after, ["vibe-acp"])
+        self.assertNotIn("--workdir", cmd)
+
+    def test_acp_mode_workspace_at_host_path(self):
+        cmd = self.build(
+            ["--acp", "--workspace", str(self.ws), "--config-dir", str(self.cfg)]
+        )
+        self.assertIn(f"{self.ws}:/workspace/proj:rw", cmd)
+        self.assertIn(f"{self.ws}:{self.ws}:rw", cmd)
+
+    def test_acp_mode_never_allocates_tty(self):
+        cmd = self.build(
+            ["--acp", "--workspace", str(self.ws), "--config-dir", str(self.cfg)],
+            stdin_tty=True,
+            stdout_tty=True,
+        )
+        self.assertIn("-i", cmd)
+        self.assertNotIn("-t", cmd)
+
+    def test_acp_mode_rejects_resume(self):
+        with self.assertRaises(vs.SandboxError):
+            self.build(
+                [
+                    "--acp",
+                    "--resume",
+                    "--workspace",
+                    str(self.ws),
+                    "--config-dir",
+                    str(self.cfg),
+                ]
+            )
+
+    def test_acp_mode_rejects_container_args(self):
+        with self.assertRaises(vs.SandboxError):
+            self.build(
+                [
+                    "--acp",
+                    "--workspace",
+                    str(self.ws),
+                    "--config-dir",
+                    str(self.cfg),
+                    "--",
+                    "--agent",
+                    "ask",
+                ]
+            )
+
+    def test_acp_mode_blacklist_both_paths(self):
+        cmd = self.build(
+            [
+                "--acp",
+                "--workspace",
+                str(self.ws),
+                "--config-dir",
+                str(self.cfg),
+                "--blacklist",
+                "node_modules",
+            ]
+        )
+        self.assertIn("/workspace/proj/node_modules:ro,size=1m,mode=0555", cmd)
+        self.assertIn(f"{self.ws}/node_modules:ro,size=1m,mode=0555", cmd)
 
     def test_pull_default_and_no_pull(self):
         argv = ["--workspace", str(self.ws), "--config-dir", str(self.cfg)]

@@ -47,6 +47,7 @@ The workspace is mounted into the container at `/workspace/<directory-name>` and
 | `-v`, `--volume TEXT`          | Additional path to mount (see [Volumes](#volumes))                             |
 | `--ssh-key TEXT`               | SSH key from `~/.ssh` to mount read-only (see [SSH keys](#ssh-keys))           |
 | `-r`, `--resume`               | Resume the most recent session                                                 |
+| `--acp`                        | Run `vibe-acp` for an ACP client (see [ACP mode](#acp-mode))                    |
 | `-b`, `--blacklist TEXT`       | Directory to hide inside the container (see [Blacklist](#blacklist))           |
 | `-k`, `--kubernetes`, `--kube` | Mount `~/.kube/config` read-only                                               |
 | `-D`, `--docker-arg TEXT`      | Extra argument for `docker run` (see [Docker arguments](#docker-arguments))    |
@@ -213,6 +214,43 @@ scoped to the project you started from.
 
 A resumed session keeps the model it was started with, so `--model` has no
 effect together with `--resume`. Start a new session to switch models.
+
+## ACP mode
+
+`--acp` runs the sandbox for an ACP client — JetBrains IDEs 2026.3 with the
+Air plugin, or any other editor speaking the Agent Client Protocol — instead
+of a terminal: the container starts `vibe-acp`, and the wrapper communicates
+over plain stdio pipes, which is what such a client launches.
+
+```plain
+vibe-sandbox --acp --workspace ~/src/my-project
+```
+
+In ACP mode the wrapper:
+
+- replaces the image entrypoint with the bare `entrypoint.sh`, so `vibe-acp`
+  runs through the same user mapping and configuration directory as an
+  interactive session
+- mounts the workspace **additionally at its own host path**: ACP clients
+  address files by host path, and only an identical path inside the container
+  resolves them (symlinks in the path are resolved first; open the project in
+  the editor under the same path)
+- hides `--blacklist` directories under both paths
+- never allocates a tty, and takes no interactive-CLI arguments: `--resume`
+  and arguments after `--` are refused
+
+Sessions an ACP client starts live in the same configuration directory as
+interactive ones and appear in `vibe --resume`.
+
+In a JetBrains IDE with Air, register a custom agent per project:
+
+```plain
+Command:   /home/<user>/.local/bin/vibe-sandbox
+Arguments: --acp --workspace /home/<user>/src/my-project
+```
+
+Typed into a terminal, `vibe-sandbox --acp` starts the ACP server, but nothing
+on the other end speaks the protocol; interrupt it with Ctrl+C.
 
 ## Configuration directory
 
