@@ -10,11 +10,10 @@ set -euo pipefail
 # lines around it (a password line, comments) are ignored. Use --key FILE to
 # sign with a local PEM file instead.
 #
-# Nothing is committed or pushed by default; the release files are staged
-# and the suggested git commands are printed at the end. --commit commits
-# exactly vibe-sandbox and vibe-sandbox.sig and tags the release commit with
-# the version. --push implies --commit and pushes branch main to origin, the
-# branch the raw URL serves (the tag stays local until pushed by hand).
+# Nothing is pushed by default; the release files are committed with the
+# message 'chore(release): <VERSION>' and the release commit is tagged with
+# the version. --push pushes branch main to origin, the branch the raw URL
+# serves (the tag stays local until pushed by hand).
 #
 # Re-running with the same version skips the bump and re-signs, which is the
 # correct repair after editing vibe-sandbox post-signature: the signature
@@ -24,7 +23,6 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 PASS_ENTRY="vibe-sandbox/release-key"
 KEY_FILE=""
-DO_COMMIT=false
 DO_PUSH=false
 VERSION=""
 
@@ -43,9 +41,8 @@ options:
   --key FILE         sign with a local PEM private key instead of pass
   --pass-entry NAME  pass entry holding the PEM key
                      (default: vibe-sandbox/release-key)
-  --commit           commit vibe-sandbox and vibe-sandbox.sig, and tag the
-                     release commit with VERSION
-  --push             imply --commit and push branch main to origin
+  --push             push branch main to origin (the commit and the tag are
+                     made regardless; the tag itself is not pushed)
   -h, --help         show this help
 EOF
     exit "${1:-0}"
@@ -60,8 +57,9 @@ while [ $# -gt 0 ]; do
         --pass-entry)
             [ $# -ge 2 ] || die "--pass-entry requires a name argument"
             PASS_ENTRY="$2"; shift 2 ;;
-        --commit) DO_COMMIT=true; shift ;;
-        --push) DO_PUSH=true; DO_COMMIT=true; shift ;;
+        --commit)
+            die "--commit is gone: the release is committed and tagged by default now" ;;
+        --push) DO_PUSH=true; shift ;;
         --*) die "unknown option: $1" ;;
         *)
             [ -z "$VERSION" ] || die "more than one version given ($VERSION, $1)"
@@ -170,48 +168,45 @@ signature="$(openssl pkeyutl -sign -inkey "$sign_key" -rawin -in vibe-sandbox \
 
 ./vibe-sandbox verify
 
-# --- publish (RELEASE.md step 6), only when asked --------------------------
+# --- commit, tag and push (RELEASE.md step 6) -------------------------------
 
 if [ "$DO_PUSH" = true ]; then
     branch="$(git rev-parse --abbrev-ref HEAD)"
     [ "$branch" = "main" ] || \
         die "publishing expects branch main (you are on '$branch')"
 fi
-if [ "$DO_COMMIT" = true ]; then
-    # A previous default run already staged the release files; unstage them
-    # so only foreign staged changes fail the check below.
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "release: not a git repository; skipping commit and tag"
+else
+    # Manually staged release files are fine (added again below); anything
+    # else staged must not leak into the release commit.
     git reset -q -- vibe-sandbox vibe-sandbox.sig >/dev/null 2>&1 || true
     git diff --cached --quiet || \
         die "the git index is not empty; commit or unstage first"
     git add vibe-sandbox vibe-sandbox.sig
-    git commit -m "release: vibe-sandbox ${VERSION}"
-    if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
-        die "tag ${VERSION} already exists (the release commit was created); move it with 'git tag -f ${VERSION}' if this release supersedes it"
+    if git diff --cached --quiet; then
+        echo "release: nothing to commit; the release is already committed"
+    else
+        git commit -m "chore(release): ${VERSION}"
     fi
-    git tag "${VERSION}"
+    if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null 2>&1; then
+        if [ "$(git rev-parse "refs/tags/${VERSION}")" = "$(git rev-parse HEAD)" ]; then
+            echo "release: tag ${VERSION} already points at the release commit"
+        else
+            die "tag ${VERSION} already exists at another commit; move it with 'git tag -f ${VERSION}' if this release supersedes it"
+        fi
+    else
+        git tag "${VERSION}"
+    fi
 fi
 if [ "$DO_PUSH" = true ]; then
     git push origin main
 fi
 
-# --- stage the release files so only the commit and the tag remain ---------
-
-if [ "$DO_COMMIT" != true ]; then
-    if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        git add vibe-sandbox vibe-sandbox.sig
-    else
-        echo "release: not a git repository; skipping git add"
-    fi
-fi
-
 echo
 echo "release: $VERSION is signed and verified."
-if [ "$DO_COMMIT" != true ]; then
-    echo "next steps:"
-    echo "  git commit -m \"release: vibe-sandbox ${VERSION}\"   # files are staged"
-    echo "  git tag ${VERSION}"
-fi
 if [ "$DO_PUSH" != true ]; then
+    echo "next steps:"
     echo "  git push origin main ${VERSION}   # main serves the raw URL; ${VERSION} is the tag"
     echo "  # then check the served bytes (RELEASE.md step 7) and the rollout (step 8)"
 fi
